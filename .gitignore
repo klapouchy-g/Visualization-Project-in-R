@@ -1,0 +1,28 @@
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+*.Rproj.user
+.DS_Store
+Thumbs.db
+
+# Rendered document output
+All_Graphs.html
+All_Graphs_files/
+
+# R session files
+.Rhistory
+.RData
+.Ruserdata
+
+# RStudio files
+.Rproj.user/
+
+# renv local library and cache
+renv/library/
+renv/staging/
+renv/python/
+
+# Generated outputs
+outputs/figures/*
+!outputs/figures/.gitkeep

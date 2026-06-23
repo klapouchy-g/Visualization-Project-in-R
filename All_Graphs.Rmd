@@ -1,0 +1,502 @@
+---
+title: "Graphs"
+author: "Kacper Geisshirt 443171 & Szymon Grabowski 473037"
+date: "2026-01-02"
+output: html_document
+---
+A very important note for this code, all the graphs are set up to look good when being exported into the
+1920x1080 ratio, so the proportions in the R preview are not at all like what they look like in the presentation. With this in mind, please judge only the code itself and ignore seemingly incorrect sizing. We are sorry for the inconvenience.
+```{r setup, include=FALSE, warning=FALSE}
+output_dir <- file.path("outputs", "figures")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  fig.path = paste0(output_dir, "/knitted-"),
+  dev = "png",
+  dpi = 150
+)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(zoo)
+library(tidyverse)
+library(patchwork)
+library(scales)
+library(sf)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(gganimate)
+library(ggridges)
+library(cowplot)
+```
+
+
+```{r temperature, echo=FALSE}
+
+world_temp = read.csv("data\\temperature-anomaly-1890.csv")
+colnames(world_temp)
+temperature = read.csv("data\\annual-temperature-anomalies.csv")
+
+var <- "Global_average_temperature_anomaly_relative_to_1861_1890"
+
+df <- world_temp %>%
+  filter(Year > 1890 & Entity == "World") %>%
+  transmute(
+    Year,
+    anomaly = .data[[var]]
+  ) %>%
+  arrange(Year) %>%
+  mutate(
+    ma15 = zoo::rollapply(anomaly, width = 15, FUN = mean, align = "right",
+                          fill = NA, partial = FALSE),
+    year_to_year      = anomaly - lag(anomaly),
+    year_to_year_ma10 = zoo::rollapply(year_to_year, width = 10, FUN = mean, align = "right",
+                              fill = NA, partial = FALSE)
+  )
+
+df_ma <- df %>% filter(!is.na(ma15))
+
+# The goal here was to showcase how a big part of the rise in anomalies (arbitrary 50%) happened quite recently
+end_year <- max(df_ma$Year)
+end_val  <- df_ma %>% filter(Year == end_year) %>% pull(ma15)
+
+start_year <- min(df_ma$Year)
+start_val  <- df_ma %>% filter(Year == start_year) %>% pull(ma15)
+
+overall_rise <- end_val - start_val
+target_rise  <- 0.50 * overall_rise
+
+cutoff_row <- df_ma %>%
+  arrange(desc(Year)) %>%
+  mutate(rise_from_year_to_end = end_val - ma15) %>%
+  filter(rise_from_year_to_end >= target_rise) %>%
+  slice(1)
+
+cutoff_year <- cutoff_row$Year
+cutoff_val  <- cutoff_row$ma15
+share <- (end_val - cutoff_val) / overall_rise
+
+p_levels <- ggplot(df, aes(x = Year, y = anomaly)) +
+  annotate("rect", xmin = cutoff_year, xmax = Inf, ymin = -Inf, ymax = Inf, alpha = 0.10) +
+  geom_line(linewidth = 1.25,color = "red") +
+  geom_vline(xintercept = cutoff_year, linetype = "dashed", linewidth = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.4) +
+  labs(
+    title = "Global average temperature anomaly (relative to 1861–1890)",
+    subtitle = paste0(
+      "Shaded region = most recent years responsible for ~50% of total rise since ",
+      start_year, " (based on trailing 15-year mean).\n",
+      "Cutoff year = ", cutoff_year, " (share = ", percent(share, accuracy = 0.1), ")."
+    ),
+    x = "Year",
+    y = "Temperature anomaly (°C)"
+  ) + theme_minimal()
+
+p_levels
+
+ggsave(
+  filename = file.path(output_dir, "01_temperature_anomaly.png"),
+  plot = p_levels, width = 16, height = 9, units = "in", dpi = 150
+)
+```
+```{r temperature vs emissions, echo=FALSE}
+year_min <- 1860
+
+temp <- world_temp %>%
+  filter(Entity == "World") %>%
+  transmute(
+    Year = as.integer(Year),
+    temp_anom = .data[[var]]
+  )
+
+ghg <- read_csv("data/total-ghg-emissions.csv") %>%
+  filter(Entity == "World") %>%
+  transmute(
+    Year = as.integer(Year),
+    ghg_annual = `Annual greenhouse gas emissions in CO₂ equivalents`
+  ) %>%
+  filter(is.finite(ghg_annual))
+
+df <- inner_join(temp, ghg, by = "Year") %>%
+  arrange(Year) %>%
+  filter(Year >= year_min) %>%
+  filter(is.finite(temp_anom), is.finite(ghg_annual)) %>%
+  mutate(ghg_cum = cumsum(ghg_annual))
+
+rng_bar <- range(df$ghg_annual, na.rm = TRUE)
+rng_temp <- range(df$temp_anom,  na.rm = TRUE)
+
+df <- df %>%
+  mutate(
+    temp_on_bar = rescale(temp_anom, to = rng_bar, na.rm = TRUE),
+    cum_on_bar  = rescale(ghg_cum,   to = rng_bar, na.rm = TRUE)
+  )
+
+p <- ggplot(df, aes(Year)) +
+  geom_col(aes(y = ghg_annual), fill = "grey85", width = 0.85) +
+  geom_line(aes(y = cum_on_bar, color = "Cumulative GHG emissions"), linewidth = 1.1) +
+  geom_line(aes(y = temp_on_bar), color = "red", alpha = 0.20, linewidth = 0.7) +
+  geom_smooth(aes(y = temp_on_bar, color = "Temperature anomaly (trend)"),
+              method = "loess", se = FALSE, span = 0.25, linewidth = 1.3) +
+  scale_y_continuous(
+    name = "Annual GHG emissions (CO2)",
+    sec.axis = sec_axis(
+      ~ (. - rng_bar[1]) / diff(rng_bar) * diff(rng_temp) + rng_temp[1],
+      name = "Temperature anomaly (°C, vs 1861–1890)"
+    )
+  ) +
+  scale_x_continuous(
+    breaks = seq(floor(min(df$Year)/30)*30, ceiling(max(df$Year)/30)*30, by = 30)
+  ) +
+  scale_color_manual(values = c(
+    "Cumulative GHG emissions" = "black",
+    "Temperature anomaly (trend)" = "red"
+  )) +
+  labs(
+    x = NULL,
+    color = NULL
+  ) +
+  theme_minimal(base_size = 22) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom",
+    legend.text = element_text(size = 22),
+    axis.text.x = element_text(size = 22, colour = "black"),
+    axis.text.y = element_text(size = 22, colour = "black"),
+    axis.text.y.right = element_text(size = 22, colour = "black"),
+    axis.title.x = element_text(size = 22,colour = "black"),
+    axis.title.y = element_text(size = 22,colour = "black"),
+    axis.title.y.right = element_text(size = 22,colour = "black"),
+  )
+
+
+p_final <- ggdraw(p) +
+  draw_label("Temperature Trend vs Emissions",
+             x = 0.02, y = 0.98, hjust = 0, vjust = 1.5,
+             fontface = "bold", size = 50) +
+  draw_label("Bars: Annual Green House Gas emissions",
+             x = 0.02, y = 0.94, hjust = 0, vjust = 2.5,
+             size = 35)
+
+p_final
+
+ggsave(
+  filename = file.path(output_dir, "02_temperature_vs_emissions.png"),
+  plot = p_final, width = 16, height = 9, units = "in", dpi = 150
+)
+
+```
+
+```{r map, echo=FALSE}
+df2 <- temperature %>%
+  mutate(
+    Year = as.integer(Year),
+    Temperature.anomaly = as.numeric(Temperature.anomaly),
+    Code = na_if(Code, "")  
+  ) %>%
+  filter(!is.na(Year), !is.na(Temperature.anomaly))
+
+year_pick <- max(df2$Year, na.rm = TRUE)
+
+world_sf <- ne_countries(scale = "medium", returnclass = "sf") %>%
+  select(iso_a3, name_long, admin, sovereignt, geometry) %>%
+  mutate(
+    iso3 = iso_a3,
+    iso3 = case_when(
+      str_detect(admin, regex("^France$", ignore_case = TRUE)) ~ "FRA",
+      str_detect(admin, regex("^Norway$", ignore_case = TRUE)) ~ "NOR",
+      str_detect(admin, regex("^Kosovo$", ignore_case = TRUE)) ~ "OWID_KOS",
+      TRUE ~ iso3
+    )
+  )
+
+df_years <- df2 %>%
+  filter(!is.na(Code), Year >= 2015) %>%
+  select(Code, Year, Temperature.anomaly)
+
+p_anim <- world_sf %>%
+  left_join(df_years, by = c("iso3" = "Code")) %>%
+  ggplot() +
+  geom_sf(aes(fill = Temperature.anomaly), linewidth = 0.05) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+  guides(fill = guide_colorbar(
+    barheight = unit(0.8, "npc"),
+    barwidth  = unit(0.03, "npc") 
+  )) +
+  theme_minimal(base_size = 30) +
+  labs(
+    title = "Annual temperature anomaly vs 1991–2020",
+    subtitle = "Year: {frame_time}",
+    fill = "°C"
+  ) +
+  theme(
+    title = element_text(size = 30, colour = "black"),
+    plot.subtitle = element_text(size = 30, colour = "black")
+  ) +
+  transition_time(Year) +
+  ease_aes("linear")
+
+p_anim
+anim <- animate(p_anim, nframes = 400, fps = 15, end_pause = 100, width = 1920, height = 1080, renderer = gifski_renderer() )
+#anim
+
+anim_save(file.path(output_dir, "03_temperature_world.gif"), animation = anim)
+```
+
+
+```{r heatmap, echo=FALSE}
+N <- 10
+latest_year <- 2024
+decade_start <- latest_year - 9
+
+# The idea here is to show both the most and least impacted countries with two separete heatmaps and colors
+names(df2)
+dplyr::glimpse(df2)
+
+decade_vals <- df2 %>%
+  filter(Year >= decade_start, Year <= latest_year) %>%
+  group_by(Entity) %>%
+  summarise(decade_anom = mean(Temperature.anomaly, na.rm = TRUE), .groups = "drop")
+
+warm_entities <- decade_vals %>%
+  arrange(desc(decade_anom)) %>%
+  slice_head(n = N) %>%
+  pull(Entity)
+
+cool_entities <- decade_vals %>%
+  arrange(desc(decade_anom)) %>%
+  slice_tail(n = N) %>%
+  pull(Entity)
+
+keep_entities <- c(warm_entities, cool_entities)
+
+df_sub <- df2 %>%
+  filter(Entity %in% keep_entities, Year >= 1960) %>%
+  left_join(decade_vals, by = "Entity") %>%
+  mutate(
+    group = if_else(Entity %in% warm_entities, "Warmest (Top N)", "Coolest (Bottom N)"),
+    Entity = factor(Entity, levels = rev(keep_entities))
+  )
+
+# Heatmaps
+p_warm <- ggplot(df_sub %>% filter(group == "Warmest (Top N)"),
+                 aes(x = Year, y = Entity, fill = Temperature.anomaly)) +
+  geom_tile() +
+  scale_fill_gradient(low = "white", high = "red") +
+  guides(fill = guide_colorbar(
+    barheight = unit(0.7, "npc"),
+    barwidth  = unit(0.03, "npc") 
+  )) +
+  labs(x = NULL, y = NULL, fill = "°C (warm block)") +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid = element_blank(),
+        axis.text.y = element_text(color = "black"),
+        axis.text.x = element_text(color = "black"))
+
+p_cool <- ggplot(df_sub %>% filter(group == "Coolest (Bottom N)"),
+                 aes(x = Year, y = Entity, fill = Temperature.anomaly)) +
+  geom_tile() +
+  scale_fill_gradient(low = "blue", high = "white") +
+  guides(fill = guide_colorbar(
+    barheight = unit(0.7, "npc"),
+    barwidth  = unit(0.03, "npc") 
+  )) +
+  labs(x = NULL, y = NULL, fill = "°C (cool block)") +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid = element_blank(),
+        axis.text.y = element_text(color = "black"),
+        axis.text.x = element_text(color = "black"))
+
+p_heatmap <- (p_warm / p_cool) +
+  plot_annotation(
+    title = "Temperature anomalies — Top & bottom countries by last-decade average",
+    subtitle = paste0(
+      "Ranking uses mean anomaly over ", decade_start, "–", latest_year,
+      " (showing years 1960–", latest_year, ")"
+    )
+  ) &
+  theme(
+    plot.title = element_text(size = 30, hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(size = 20, hjust = 0.5)
+  )
+
+p_heatmap
+
+ggsave(
+  filename = file.path(output_dir, "04_temperature_heatmaps.png"),
+  plot = p_heatmap, width = 16, height = 9, units = "in", dpi = 150
+)
+```
+
+```{r co2, echo=FALSE}
+library(Rmisc)
+library(countrycode)
+
+co2_emissions <- read.csv("data\\annual-co2-emissions-per-country.csv")
+
+# map annual Co2
+
+co2_map <- world_sf %>%
+  left_join(co2_emissions, by = c("iso3" = "Code"))
+
+
+options(scipen = 12)
+
+co2_map_pos <- co2_map %>% dplyr::filter(!is.na(Annual.CO..emissions), Annual.CO..emissions > 0)
+
+p <- ggplot(co2_map_pos) +
+  geom_sf(aes(fill = Annual.CO..emissions)) +
+  coord_sf(expand = FALSE) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    trans = "log10",
+    guide = guide_colorbar(barwidth = 30),
+    name = "Annual CO2 emissions"
+  ) +
+  guides(fill = guide_colorbar(
+    barheight = unit(0.09, "npc"),
+    barwidth  = unit(0.8, "npc") 
+  )) +
+  theme(
+    legend.position = "bottom",
+    legend.ticks = element_line(color = "red"),
+    legend.title = element_text(size = 35)
+  )
+p
+
+ggsave(
+  filename = file.path(output_dir, "05_annual_co2_map.png"),
+  plot = p, width = 16, height = 9, units = "in", dpi = 150
+)
+```
+
+```{r co2 per capita, echo=FALSE}
+co_per_capita <- read.csv("data\\co-emissions-per-capita.csv")
+
+co2_pc_map <- world_sf %>%
+  left_join(co_per_capita, by = c("iso3" = "Code"))
+
+p2 <- ggplot(data = co2_pc_map) +
+  geom_sf(aes(fill =  Annual.CO..emissions..per.capita.)) +
+  coord_sf(expand = FALSE) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    trans = "log",
+    breaks = c(0.001, 0.01, 0.1, 0.5, 1),
+    labels = c("1 kg", "10 kg", "100 kg", "500 kg", "1 t"),
+    guide = guide_colorbar(barwidth = 30),
+    name = "CO2 per capita"
+  ) +
+  guides(fill = guide_colorbar(
+    barheight = unit(0.09, "npc"),
+    barwidth  = unit(0.8, "npc") 
+  )) +
+  theme(
+    legend.position = 'bottom',
+    legend.title = element_text(size = 35)
+    )
+p2
+
+ggsave(
+  filename = file.path(output_dir, "06_co2_per_capita_map.png"),
+  plot = p2, width = 16, height = 9, units = "in", dpi = 150
+)
+```
+
+```{r energy multigraph, echo=FALSE}
+geothermal <- read.csv("data\\installed-geothermal-capacity.csv")
+solar <- read.csv("data\\installed-solar-pv-capacity.csv")
+wind_energy_cap <- read.csv("data\\cumulative-installed-wind-energy-capacity-gigawatts.csv")
+climate_believe <- read.csv("data\\share-believe-climate.csv")
+#CO2
+co2_emissions$continent <- countrycode(
+  sourcevar   = co2_emissions$Code,   
+  origin      = "iso3c",
+  destination = "continent"
+)
+
+co2_emissions$continent2 <- ifelse(
+  co2_emissions$Code == "CHN", 
+  "China", 
+  co2_emissions$continent
+)
+
+#solar
+solar$continent <- countrycode(
+  sourcevar   = solar$Code,  
+  origin      = "iso3c",
+  destination = "continent"
+)
+
+
+#Geothermal
+geothermal$continent <- countrycode(
+  sourcevar   = geothermal$Code,   
+  origin      = "iso3c",
+  destination = "continent"
+)
+
+#wind
+wind_energy_cap$continent <- countrycode(
+  sourcevar   = wind_energy_cap$Code,   
+  origin      = "iso3c",
+  destination = "continent"
+)
+
+
+table(climate_believe$continent, useNA = "ifany")
+
+
+solar <- solar %>%
+  mutate(continent2 = ifelse(Code == "CHN", "China", continent))
+
+
+p1 <- solar %>%
+  filter(!is.na(continent2), Year >= 2010) %>%
+  ggplot(aes(x = Year, y = Solar.capacity..total...GW., fill = continent2)) +
+  geom_col(position = "dodge")+
+  labs(title = 'Solar')
+
+
+p2 <- geothermal %>%
+  filter(!is.na(continent)) %>%
+  ggplot(aes(x = Year, y = Geothermal.capacity..total., fill = continent)) +
+  geom_col(position = "dodge")+
+  labs(title = 'Geothermal')
+
+wind_energy_cap <- wind_energy_cap %>%
+  mutate(continent2 = ifelse(Code == "CHN", "China", continent))
+
+p3 <- wind_energy_cap %>%
+  filter(!is.na(continent2), Year >= 2010) %>%
+  ggplot(aes(x = Year, y = Wind.capacity..total...GW., fill = continent2)) +
+  geom_col(position = "dodge")+
+  labs(title = 'Wind energy')
+
+co2_emissions_clean <- co2_emissions %>%
+  select(Entity, Code, Year, Annual.CO..emissions, continent2)
+
+co2_continent <- co2_emissions_clean %>%
+  dplyr::filter(!is.na(continent2), Year >= 1950) %>%
+  dplyr::group_by(Year, continent2) %>%
+  dplyr::summarise(
+    total_emissions = sum(Annual.CO..emissions, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+q1 <- ggplot(co2_continent, aes(x = Year, y = total_emissions, color = continent2)) +
+  geom_line() +
+  labs(title = "Total CO2 emissions by continent")
+
+p_energy <- (p2 | p1) / (p3 | q1)
+p_energy
+
+ggsave(
+  filename = file.path(output_dir, "07_energy_multigraph.png"),
+  plot = p_energy, width = 16, height = 9, units = "in", dpi = 150
+)
+```
